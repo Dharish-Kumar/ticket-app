@@ -1,0 +1,122 @@
+rules_version = '2';
+
+// Security rules: they check every change the browser makes
+// (role, status change, who is assigned, which fields may change).
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===================== EDIT THESE TWO LINES =====================
+    function domainOk()    { return request.auth.token.email.lower().matches('.*@bigbasket[.]com'); }
+    function isBootstrap() { return me() in ['dharishkumar.k@bigbasket.com']; }
+    // ================================================================
+
+    function signedIn() {
+      return request.auth != null && request.auth.token.email_verified == true && domainOk();
+    }
+    function me() { return request.auth.token.email.lower(); }
+    function userPath() { return /databases/$(database)/documents/users/$(me()); }
+    function hasUser() { return exists(userPath()); }
+    function role() {
+      return hasUser() && get(userPath()).data.active == true ? get(userPath()).data.role : '';
+    }
+    // Admin: everything · Contributor: raise/edit/delete own requests · Editor: start + upload
+    function isAdmin()       { return signedIn() && (isBootstrap() || role() == 'admin'); }
+    function isContributor() { return signedIn() && role() == 'contributor'; }
+    function isEditor()      { return signedIn() && role() == 'editor'; }
+    function canRequest()    { return isAdmin() || isContributor(); }
+    function canWork()       { return isAdmin() || isEditor(); }
+    function member()        { return isAdmin() || isContributor() || isEditor(); }
+    function changed(keys) { return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys); }
+
+    /* ---------- People ---------- */
+    match /users/{email} {
+      allow read: if isAdmin() || (signedIn() && email == me());
+      allow create: if (isAdmin() && request.resource.data.email == email
+                         && request.resource.data.role in ['admin', 'contributor', 'editor'])
+                    || (signedIn() && isBootstrap() && email == me() && request.resource.data.role == 'admin');
+      allow update: if (isAdmin() && request.resource.data.role in ['admin', 'contributor', 'editor']
+                         && !(email == me() && (request.resource.data.role != 'admin' || request.resource.data.active != true)))
+                    || (signedIn() && email == me() && changed(['name', 'photo', 'lastLogin']));
+      allow delete: if false;
+    }
+
+    /* ---------- Requests ---------- */
+    match /requests/{id} {
+      function cur() { return resource.data; }
+      function nxt() { return request.resource.data; }
+      function mine() { return cur().assignedTo != null && cur().assignedTo.email == me(); }
+      function owner() { return cur().createdBy.email == me(); }
+      function manage() { return isAdmin() || (isContributor() && owner()); }
+
+      allow read: if member();
+
+      allow create: if canRequest()
+        && nxt().status == 'open' && nxt().archived == false
+        && nxt().createdBy.email == me()
+        && nxt().skusDelivered == 0 && nxt().assignedTo == null && nxt().emailThread == null;
+
+      allow update: if member() && (
+        // Admin edits (Open or On hold)
+        (manage() && cur().archived == false && cur().status in ['open', 'on_hold'] && nxt().status == cur().status
+          && changed(['name', 'nameLower', 'subject', 'instructions', 'priority', 'dueDate',
+                      'skuCount', 'imageCount', 'skuCodes', 'requestFolder', 'updatedAt']))
+        // Contributor starts work
+        || (canWork() && cur().archived == false && cur().status == 'open'
+          && nxt().status == 'in_progress' && nxt().assignedTo.email == me()
+          && changed(['status', 'assignedTo', 'startedAt', 'updatedAt']))
+        // Hold (assigned contributor or admin)
+        || ((isAdmin() || mine() || owner()) && cur().status == 'in_progress'
+          && nxt().status == 'on_hold' && nxt().holdReason.size() > 0
+          && changed(['status', 'holdReason', 'heldAt', 'updatedAt']))
+        // Resume (assigned contributor or admin)
+        || ((isAdmin() || mine() || owner()) && cur().archived == false && cur().status == 'on_hold'
+          && nxt().status == 'in_progress'
+          && changed(['status', 'holdReason', 'updatedAt']))
+        // Upload: all SKUs → completed, some → on_hold with a comment
+        || (canWork() && mine() && cur().archived == false && cur().status == 'in_progress'
+          && nxt().skusDelivered > cur().skusDelivered && nxt().skusDelivered <= cur().skuCount
+          && ((nxt().status == 'completed' && nxt().skusDelivered == cur().skuCount)
+              || (nxt().status == 'on_hold' && nxt().skusDelivered < cur().skuCount && nxt().holdReason.size() > 0))
+          && changed(['status', 'holdReason', 'skusDelivered', 'imagesDelivered', 'output',
+                      'updatedAt', 'completedAt', 'heldAt']))
+        // Delete (archive), not while someone is working on it
+        || (manage() && cur().archived == false && cur().status != 'in_progress' && nxt().archived == true
+          && changed(['archived', 'archivedAt', 'archivedBy', 'updatedAt']))
+        // Restore within 30 days
+        || (manage() && cur().archived == true && nxt().archived == false
+          && request.time < cur().archivedAt + duration.value(30, 'd')
+          && changed(['archived', 'archivedAt', 'archivedBy', 'updatedAt']))
+        // Remember the email thread (once)
+        || (cur().emailThread == null && changed(['emailThread']))
+      );
+
+      allow delete: if false;
+
+      /* SKUs of a request */
+      match /skus/{sku} {
+        function parentAfter() { return getAfter(/databases/$(database)/documents/requests/$(id)).data; }
+        function manageParent() { return isAdmin() || (isContributor() && parentAfter().createdBy.email == me()); }
+        allow read: if member();
+        allow create: if manageParent() && parentAfter().status in ['open', 'on_hold']
+          && request.resource.data.status == 'pending';
+        allow delete: if manageParent() && parentAfter().status in ['open', 'on_hold'] && resource.data.status == 'pending';
+        allow update: if
+          (manageParent() && parentAfter().status in ['open', 'on_hold']
+            && resource.data.status == 'pending' && request.resource.data.status == 'pending'
+            && request.resource.data.skuCode == resource.data.skuCode)
+          || (canWork() && parentAfter().assignedTo.email == me()
+            && resource.data.status == 'pending' && request.resource.data.status == 'delivered'
+            && request.resource.data.deliveredBy.email == me()
+            && changed(['status', 'deliveredImages', 'deliveredBy', 'deliveredAt', 'outputFolderId']));
+      }
+
+      /* History: add in your own name; only the email result can be updated; never deleted */
+      match /history/{entry} {
+        allow read: if member();
+        allow create: if member() && request.resource.data.byEmail == me() && request.resource.data.at == request.time;
+        allow update: if member() && changed(['emailStatus', 'emailError']);
+        allow delete: if false;
+      }
+    }
+  }
+}
